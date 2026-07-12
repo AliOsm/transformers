@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import operator
+
 from ...audio_utils import AudioInput
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
@@ -148,24 +150,84 @@ class CohereAsrProcessor(ProcessorMixin):
 
         Returns:
             A list of reassembled transcription strings, one per original input sample.
+
+        Raises:
+            ValueError: If `texts` and `audio_chunk_index` are inconsistent or contain invalid chunk metadata.
         """
-        max_sample_idx = max(sample_idx for sample_idx, _ in audio_chunk_index)
-        outputs = [""] * (max_sample_idx + 1)
-        chunked = {}
+        if len(texts) != len(audio_chunk_index):
+            raise ValueError(
+                "`texts` and `audio_chunk_index` must have the same length, "
+                f"but got {len(texts)} and {len(audio_chunk_index)}."
+            )
+        if not audio_chunk_index:
+            return []
 
-        for (sample_idx, chunk_idx), text in zip(audio_chunk_index, texts):
-            if chunk_idx is None:
-                outputs[sample_idx] = text
+        direct: dict[int, str] = {}
+        chunked: dict[int, dict[int, str]] = {}
+
+        for metadata, text in zip(audio_chunk_index, texts, strict=True):
+            try:
+                raw_sample_idx, raw_chunk_idx = metadata
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Each `audio_chunk_index` entry must be a `(sample_idx, chunk_idx)` pair, but got {metadata!r}."
+                ) from error
+
+            try:
+                sample_idx = operator.index(raw_sample_idx)
+            except TypeError as error:
+                raise ValueError(
+                    f"`sample_idx` must be a non-negative integer, but got {raw_sample_idx!r}."
+                ) from error
+            if isinstance(raw_sample_idx, bool) or sample_idx < 0:
+                raise ValueError(f"`sample_idx` must be a non-negative integer, but got {raw_sample_idx!r}.")
+
+            if raw_chunk_idx is None:
+                chunk_idx = None
             else:
-                if sample_idx not in chunked:
-                    chunked[sample_idx] = []
-                chunked[sample_idx].append((chunk_idx, text))
+                try:
+                    chunk_idx = operator.index(raw_chunk_idx)
+                except TypeError as error:
+                    raise ValueError(
+                        f"`chunk_idx` must be `None` or a non-negative integer, but got {raw_chunk_idx!r}."
+                    ) from error
+                if isinstance(raw_chunk_idx, bool) or chunk_idx < 0:
+                    raise ValueError(
+                        f"`chunk_idx` must be `None` or a non-negative integer, but got {raw_chunk_idx!r}."
+                    )
 
-        for sample_idx, chunk_items in chunked.items():
-            chunk_items.sort(key=lambda item: item[0])
-            non_empty = [t for _, t in chunk_items if t and t.strip()]
-            parts = [non_empty[0].rstrip()] + [t.strip() for t in non_empty[1:]]
-            outputs[sample_idx] = separator.join(parts)
+            if chunk_idx is None:
+                if sample_idx in direct:
+                    raise ValueError(f"Duplicate unchunked row for sample {sample_idx}.")
+                if sample_idx in chunked:
+                    raise ValueError(f"Sample {sample_idx} has both chunked and unchunked rows.")
+                direct[sample_idx] = text
+            else:
+                if sample_idx in direct:
+                    raise ValueError(f"Sample {sample_idx} has both chunked and unchunked rows.")
+                sample_chunks = chunked.setdefault(sample_idx, {})
+                if chunk_idx in sample_chunks:
+                    raise ValueError(f"Duplicate chunk index {chunk_idx} for sample {sample_idx}.")
+                sample_chunks[chunk_idx] = text
+
+        sample_indices = sorted(direct.keys() | chunked.keys())
+        if any(sample_idx != expected_idx for expected_idx, sample_idx in enumerate(sample_indices)):
+            raise ValueError(f"Sample indices must be contiguous starting at 0, but got {sample_indices}.")
+
+        outputs = [""] * len(sample_indices)
+        for sample_idx, text in direct.items():
+            outputs[sample_idx] = text
+
+        for sample_idx, sample_chunks in chunked.items():
+            chunk_indices = sorted(sample_chunks)
+            if any(chunk_idx != expected_idx for expected_idx, chunk_idx in enumerate(chunk_indices)):
+                raise ValueError(
+                    f"Chunk indices for sample {sample_idx} must be contiguous starting at 0, but got {chunk_indices}."
+                )
+            non_empty = [sample_chunks[chunk_idx] for chunk_idx in chunk_indices if sample_chunks[chunk_idx].strip()]
+            if non_empty:
+                parts = [non_empty[0].rstrip()] + [text.strip() for text in non_empty[1:]]
+                outputs[sample_idx] = separator.join(parts)
 
         return outputs
 
