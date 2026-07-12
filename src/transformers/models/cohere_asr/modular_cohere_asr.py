@@ -290,7 +290,16 @@ class CohereAsrDecoder(MoonshineDecoder):
             - 0 for tokens that are **masked**.
             [What are attention masks?](../glossary#attention-mask)
         """
-        encoder_hidden_states = self.proj(encoder_hidden_states)
+        cross_attention_is_cached = (
+            past_key_values is not None
+            and len(self.layers) > 0
+            and all(past_key_values.is_updated.get(layer_idx, False) for layer_idx in range(len(self.layers)))
+        )
+        if cross_attention_is_cached:
+            # Cached cross-attention only needs source-shape metadata; its K/V states hold the projected values.
+            encoder_hidden_states = past_key_values.cross_attention_cache.layers[0].keys[:, 0]
+        else:
+            encoder_hidden_states = self.proj(encoder_hidden_states)
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

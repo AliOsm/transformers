@@ -15,6 +15,7 @@
 import copy
 import math
 import unittest
+from unittest.mock import patch
 
 from transformers import AutoProcessor, CohereAsrConfig, CohereAsrForConditionalGeneration, is_torch_available
 from transformers.audio_utils import load_audio
@@ -286,6 +287,117 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
     @unittest.skip(reason="FIXME: likely intended because we need input ids but to double-check")
     def test_generate_without_input_ids(self):
         pass
+
+    def test_encoder_projection_is_reused_during_generation(self):
+        encoder_config = copy.deepcopy(self.model_tester.encoder_config)
+        encoder_config["hidden_size"] = 20
+        model_tester = CohereAsrModelTester(self, batch_size=2, encoder_config=encoder_config)
+        config, input_features, attention_mask, _, _ = model_tester.prepare_config_and_inputs()
+        model = CohereAsrForConditionalGeneration(config).to(torch_device).eval()
+        input_features = input_features.to(torch_device)
+        attention_mask = attention_mask.to(torch_device)
+
+        for num_beams in (1, 3):
+            with self.subTest(num_beams=num_beams):
+                projection = model.model.decoder.proj
+                with patch.object(projection, "forward", wraps=projection.forward) as projection_forward:
+                    model.generate(
+                        input_features=input_features,
+                        attention_mask=attention_mask,
+                        max_new_tokens=5,
+                        num_beams=num_beams,
+                        eos_token_id=None,
+                    )
+
+                self.assertEqual(projection_forward.call_count, 1)
+
+        projection = model.model.decoder.proj
+        with patch.object(projection, "forward", wraps=projection.forward) as projection_forward:
+            model.generate(
+                input_features=input_features,
+                attention_mask=attention_mask,
+                max_new_tokens=5,
+                use_cache=False,
+                eos_token_id=None,
+            )
+
+        self.assertEqual(projection_forward.call_count, 5)
+
+    def test_encoder_projection_with_partial_cross_attention_cache(self):
+        encoder_config = copy.deepcopy(self.model_tester.encoder_config)
+        encoder_config["hidden_size"] = 20
+        model_tester = CohereAsrModelTester(self, batch_size=2, encoder_config=encoder_config)
+        config, input_features, attention_mask, decoder_input_ids, _ = model_tester.prepare_config_and_inputs()
+        model = CohereAsrForConditionalGeneration(config).to(torch_device).eval()
+        input_features = input_features.to(torch_device)
+        attention_mask = attention_mask.to(torch_device)
+        decoder_input_ids = decoder_input_ids.to(torch_device)
+        attention_mask[:, -32:] = 0
+
+        with torch.inference_mode():
+            encoder_outputs = model.model.encoder(input_features, attention_mask=attention_mask)
+            first_outputs = model(
+                encoder_outputs=encoder_outputs,
+                decoder_input_ids=decoder_input_ids,
+                use_cache=True,
+            )
+
+            complete_cache = copy.deepcopy(first_outputs.past_key_values)
+            partial_cache = copy.deepcopy(first_outputs.past_key_values)
+            last_layer_idx = len(model.model.decoder.layers) - 1
+            partial_cache.cross_attention_cache.layers[last_layer_idx] = type(
+                partial_cache.cross_attention_cache.layers[last_layer_idx]
+            )()
+            partial_cache.is_updated[last_layer_idx] = False
+            next_decoder_input_ids = torch.full_like(decoder_input_ids, 7)
+
+            projection = model.model.decoder.proj
+            with patch.object(projection, "forward", wraps=projection.forward) as projection_forward:
+                complete_outputs = model(
+                    encoder_outputs=encoder_outputs,
+                    decoder_input_ids=next_decoder_input_ids,
+                    past_key_values=complete_cache,
+                    use_cache=True,
+                )
+            self.assertEqual(projection_forward.call_count, 0)
+
+            with patch.object(projection, "forward", wraps=projection.forward) as projection_forward:
+                partial_outputs = model(
+                    encoder_outputs=encoder_outputs,
+                    decoder_input_ids=next_decoder_input_ids,
+                    past_key_values=partial_cache,
+                    use_cache=True,
+                )
+            self.assertEqual(projection_forward.call_count, 1)
+
+        torch.testing.assert_close(complete_outputs.logits, partial_outputs.logits, rtol=0, atol=0)
+        self.assertEqual(first_outputs.encoder_last_hidden_state.shape[-1], encoder_config["hidden_size"])
+
+    def test_encoder_projection_receives_gradients(self):
+        encoder_config = copy.deepcopy(self.model_tester.encoder_config)
+        encoder_config["hidden_size"] = 20
+        model_tester = CohereAsrModelTester(self, batch_size=2, encoder_config=encoder_config)
+        config, _, _, decoder_input_ids, _ = model_tester.prepare_config_and_inputs()
+        decoder = CohereAsrForConditionalGeneration(config).model.decoder.to(torch_device).train()
+        decoder_input_ids = decoder_input_ids.to(torch_device)
+        encoder_hidden_states = torch.randn(
+            model_tester.batch_size,
+            model_tester.encoder_seq_length,
+            encoder_config["hidden_size"],
+            device=torch_device,
+        )
+
+        outputs = decoder(
+            input_ids=decoder_input_ids,
+            encoder_hidden_states=encoder_hidden_states,
+            use_cache=False,
+        )
+        outputs.last_hidden_state.square().mean().backward()
+
+        gradient = decoder.proj.weight.grad
+        self.assertIsNotNone(gradient)
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertGreater(gradient.abs().sum().item(), 0)
 
 
 # TODO: remove revision
